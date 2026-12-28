@@ -1,13 +1,18 @@
 [package]
-name = "nixos-update-notifier"
+name = "id_vnotify"
 version = "0.1.0"
 edition = "2024"
 authors = ["Industrial <tom.wieland@gmail.com>"]
 description = "Notify when NixOS flake updates are available, listing exact package changes"
 license = "MIT"
-
-# Standalone crate (own Cargo.lock for nix buildRustPackage).
-[workspace]
+repository = "https://github.com/Industrial/id_vnotify"
+homepage = "https://github.com/Industrial/id_vnotify"
+readme = "README.md"
+keywords = ["nixos", "updates", "notification", "flake", "cli"]
+categories = ["command-line-utilities"]
+# The crate is the Rust and Voltaic sources; the Nix and devenv files are for
+# the repository, not for crates.io.
+include = ["src/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md", "tests/**"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env"] }

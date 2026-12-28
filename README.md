@@ -1,4 +1,4 @@
-# nixos-update-notifier
+# id_vnotify (`nixos-update-notifier`)
 
 Tells the operator what an update is waiting on (see `docs/runbooks/updates.md`):
 
@@ -115,9 +115,8 @@ The old root nightly switch in `features/nixos/auto-update` is gone; that featur
 Standalone crate (own `Cargo.lock` for `buildRustPackage`):
 
 ```bash
-cd rust/tools/nixos-update-notifier
-cargo test
-bash bin/ci/cargo-standalone package nixos-update-notifier   # from the repo root
+devenv shell -- check
+# fmt, clippy, tests, cargo package
 ```
 
 The vdiff parser's tests read real `vdiff --json` captures of drakkar's system generations
@@ -129,3 +128,14 @@ The vdiff parser's tests read real `vdiff --json` captures of drakkar's system g
 - Auto `nixos-rebuild switch` / reboot
 - GNOME Software–style update UI (Shell extensions are GJS-only; this is banner + tray text)
 - Replacing `bin/update/host` or interactive rebuild workflows
+
+## Install
+
+```nix
+inputs.id_vnotify.url = "github:Industrial/id_vnotify/v0.1.0";
+# then inputs.id_vnotify.packages.${system}.default.override { vdiff = …; }
+```
+
+or `cargo install id_vnotify` (the binary is `nixos-update-notifier`). Extracted with its
+history from [nixos-dotfiles](https://github.com/Industrial/nixos-dotfiles)
+`rust/tools/nixos-update-notifier`, whose `features/cli/nixos-update-notifier` runs it.
