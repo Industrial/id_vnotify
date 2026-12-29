@@ -1,0 +1,88 @@
+-- The program: the command line with its host defaults, one run as an
+-- id_effect effect, and its report on stdout. A failure is one line on
+-- stderr and exit 1; a bad command line is clap's message and exit 2.
+
+import std::process::{Command, ExitCode}
+import std::sync::Arc
+
+import crate::config::{Config, parse}
+import crate::notify::SystemNotifier
+import crate::run::{CheckOutcome, CheckReport, SharedNotifier, default_flake_dir, run_check}
+
+-- `uname -n`.
+hostname_from_uname : Option String
+hostname_from_uname =
+  out = ((Command::new "uname").arg "-n").output ()
+  | out is Ok o && o.status.success () = Some $ (String::from_utf8_lossy $ &o.stdout).trim ().to_string ()
+  | _                                  = None
+
+-- The hostname and the flake when the command line and environment left
+-- them out: `uname -n`, and the root flake under $HOME.
+pub with_defaults : Config -> Config
+with_defaults config =
+  mut c = config
+  | c.hostname.is_empty () && (hostname_from_uname ()).is_some () =
+    c.hostname := (hostname_from_uname ()).unwrap_or_default ()
+  home = (std::env::var "HOME").unwrap_or ("/home/tom".to_string ())
+  | c.flake.is_none () =
+    c.flake := Some $ default_flake_dir $ &home
+  c
+
+-- What upstream would change, on stdout.
+outcome_lines : &Config -> &CheckOutcome -> ()
+outcome_lines config outcome =
+  current = config.current_system.display ()
+  | outcome is CheckOutcome::UpToDate                           = println! \-> "nixos-update-notifier: system flake lock is up to date"
+  | outcome is CheckOutcome::ReviewPending                      = println! \-> "nixos-update-notifier: skipped the local upstream check; the open PR carries the diff"
+  | outcome is CheckOutcome::LockChangedNoPackageDiff           = println! \-> "nixos-update-notifier: flake.lock would change, but no package-level diff vs {current}"
+  | outcome is CheckOutcome::LockUpdatesPending reason payloads =
+    println! \-> "nixos-update-notifier: updates pending ({reason})"
+    mut it = payloads.iter ()
+    loop
+      Some p = it.next () else break
+      println! \-> "--- {p.summary} ---\n{p.body}"
+  | outcome is CheckOutcome::PackageUpdates changes payloads    =
+    println! \-> "nixos-update-notifier: {changes.len ()} package(s) would update:"
+    mut cs = changes.iter ()
+    loop
+      Some c = cs.next () else break
+      println! \-> "  {c}"
+    mut ps = payloads.iter ()
+    loop
+      Some p = ps.next () else break
+      eprintln! \-> "notified: {p.summary}"
+  ()
+
+-- The run's report, on stdout.
+pub report_lines : &Config -> &CheckReport -> ()
+report_lines config report =
+  mut it = report.pending.lock_prs.iter ()
+  loop
+    Some pr = it.next () else break
+    println! \-> "nixos-update-notifier: lock bump awaiting review: {pr}"
+  links = report.pending.reboot.join ", "
+  | !(report.pending.reboot.is_empty ()) = println! \-> "nixos-update-notifier: reboot pending ({links} differ from the booted system)"
+  outcome_lines config $ &report.outcome
+  ()
+
+-- The process.
+pub main_code : ExitCode
+main_code =
+  config   = with_defaults $ parse ()
+  notifier = Arc::new SystemNotifier : SharedNotifier
+  exit     = (run_check (config.clone ()) notifier).block_on ()
+  result   = exit.into_result ()
+  | result is Ok report =
+    report_lines (&config) $ &report
+    ExitCode::SUCCESS
+  | result is Err cause =
+    -- A typed failure is exit 1, as before; a defect (a panic in a step) is
+    -- exit 101, what the panic itself exited with.
+    described = format!("{cause:?}")
+    failed = cause.fail_option ()
+    | failed is Some e =
+      eprintln! \-> "nixos-update-notifier: {e}"
+      ExitCode::from 1
+    | _                =
+      eprintln! \-> "nixos-update-notifier: {described}"
+      ExitCode::from 101

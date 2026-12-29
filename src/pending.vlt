@@ -1,0 +1,256 @@
+-- What is waiting on the operator, beyond "upstream moved".
+--
+-- Under the update policy (docs/adr/0006-update-policy.md) a lock bump arrives
+-- as a pull request, comin converges hosts from merged main, and nothing
+-- reboots on its own. So the two things only the operator can do are: review
+-- the open lock-bump PR, and reboot into a kernel that comin already switched
+-- to. This module detects both.
+
+import std::fs
+import std::path::Path
+import std::process::Command
+
+import serde_json::Value
+
+import crate::notify::NotificationPayload
+
+-- The links whose change `switch-to-configuration switch` cannot apply live.
+-- Same set NixOS itself compares when deciding a reboot is needed.
+pub const BOOT_LINKS : [&str; 3] = ["kernel", "initrd", "kernel-modules"]
+
+@derive Debug Clone Default PartialEq Eq
+pub data Pending
+  -- Which of BOOT_LINKS differ between the booted and the current system.
+  pub reboot (Vec String)
+  -- URLs of open lock-bump pull requests.
+  pub lock_prs (Vec String)
+
+pub is_empty : &Self -> bool
+is_empty (it Pending) = it.reboot.is_empty () && it.lock_prs.is_empty ()
+
+-- Does one boot link differ? Missing on both sides is not a difference;
+-- missing on one side is.
+differs : &Path -> &Path -> &str -> bool
+differs booted current name = (fs::canonicalize $ booted.join name).ok () != (fs::canonicalize $ current.join name).ok ()
+
+-- Boot-critical links that differ between `booted` and `current`.
+pub reboot_differences : &Path -> &Path -> Vec String
+reboot_differences booted current = ((BOOT_LINKS.iter ().filter (\name -> differs booted current name)).map (\name -> name.to_string ())).collect ()
+
+-- Is `head` a lock-bump branch: the legacy single PR's `branch` itself, or one
+-- of vbump's per-input `<branch>-<input>` (`update/flake-lock-nixpkgs`, GH-200)?
+pub is_lock_branch : &str -> &str -> bool
+is_lock_branch head branch = (head.strip_prefix branch).is_some_and (\rest -> rest.is_empty () || rest.starts_with '-')
+
+-- One open pull request, as `GET /repos/{repo}/pulls` lists it: its URL, its
+-- head branch and its head repository (None when that repository was
+-- deleted, a fork that is gone). None when a field the lookup reads is
+-- missing or of another type; unknown fields are ignored.
+@derive Debug Clone
+data Pull
+  html_url String
+  branch   String
+  repo     (Option String)
+
+head_repo : &Value -> Option (Option String)
+head_repo v =
+  | v.is_null () = Some None
+  | _            = ((v.get "full_name").and_then (\n -> n.as_str ())).map (\n -> Some $ n.to_string ())
+
+pull_of : &Value -> Option Pull
+pull_of v =
+  html_url = (v.get "html_url")? .as_str ()
+  head     = (v.get "head")?
+  branch   = (head.get "ref")? .as_str ()
+  repo     = head_repo $ (head.get "repo")?
+  h        = html_url?
+  b        = branch?
+  Some $ Pull {
+    html_url = h.to_string (),
+    branch = b.to_string (),
+    repo = repo?,
+  }
+
+-- Is this pull a lock bump of `repo` itself? A fork's PR from a branch of the
+-- same name is not.
+is_lock_pull : &Pull -> &str -> &str -> bool
+is_lock_pull p repo branch = is_lock_branch (&p.branch) branch && p.repo.as_ref ().is_some_and (\r -> r.eq_ignore_ascii_case repo)
+
+-- Lock-bump PR URLs out of a GitHub `GET /repos/{repo}/pulls` JSON response:
+-- PRs whose head is a lock branch (see is_lock_branch) of `repo` itself.
+-- Malformed JSON, or a pull without the fields read, yields nothing.
+pub parse_lock_pulls : &str -> &str -> &str -> Vec String
+parse_lock_pulls json repo branch =
+  parsed = (serde_json::from_str json : Result Value serde_json::Error).ok ()
+  pulls  = (parsed.as_ref ().and_then (\v -> v.as_array ())).and_then (\a -> (a.iter ().map pull_of).collect ()) : Option (Vec Pull)
+  | pulls is Some ps = ((ps.into_iter ().filter (\p -> is_lock_pull p repo branch)).map (\p -> p.html_url)).collect ()
+  | pulls is None    = Vec::new ()
+
+-- The one request the lookup makes: every open PR of `repo`, filtered here
+-- on `head.ref`, because GitHub's `head=` filter only matches a branch
+-- exactly and vbump opens one branch per input. `per_page=100` is GitHub's
+-- maximum, so a single page holds every open PR unless the repository has
+-- more than 100 open at once.
+pub open_pulls_url : &str -> String
+open_pulls_url repo = "https://api.github.com/repos/{repo}/pulls?state=open&per_page=100"
+
+-- Open lock-bump PRs (`branch`, or vbump's `branch-<input>`) on public `repo`
+-- (`owner/name`), via the unauthenticated GitHub API. Any failure (offline,
+-- rate limit, curl missing) yields an empty list: this is a courtesy notice,
+-- never a reason for the timer unit to fail.
+pub open_lock_prs : &str -> &str -> Vec String
+open_lock_prs repo branch =
+  | !(repo.contains '/') =
+    return Vec::new ()
+  mut curl = Command::new "curl"
+  curl.args (["-fsS", "--max-time", "20", "-H", "Accept: application/vnd.github+json"])
+  curl.arg (open_pulls_url repo)
+  out = curl.output ()
+  | out is Ok o && o.status.success () = parse_lock_pulls (&String::from_utf8_lossy (&o.stdout)) repo branch
+  | _                                  = Vec::new ()
+
+-- What the reboot needs, for its notice.
+booting : &[String] -> &'static str
+booting reboot =
+  | reboot.iter ().any (\r -> r == "kernel") = "kernel"
+  | _                                        = "boot files"
+
+-- One notification per kind of pending action.
+pub pending_payloads : &Pending -> Vec NotificationPayload
+pending_payloads p =
+  mut out = Vec::new () : Vec NotificationPayload
+  prs     = p.lock_prs.join "\n"
+  | !(p.lock_prs.is_empty ()) = out.push (NotificationPayload {
+    summary = "NixOS lock bump awaiting review".to_string (),
+    body = "Review and merge to update the fleet (comin applies merged main):\n{prs}",
+  })
+
+  links = p.reboot.join ", "
+  what = booting $ &p.reboot
+  | !(p.reboot.is_empty ()) = out.push (NotificationPayload {
+    summary = "NixOS reboot pending".to_string (),
+    body = "The running system differs from the booted one in: {links}.\nReboot when convenient to boot the new {what}.",
+  })
+  out
+
+@cfg test
+system : &Path -> &str -> &Path -> &Path -> std::path::PathBuf
+system root name kernel initrd =
+  dir = root.join name
+  (fs::create_dir $ &dir).expect "a system dir"
+  (std::os::unix::fs::symlink kernel (dir.join "kernel")).expect "a kernel link"
+  (std::os::unix::fs::symlink initrd (dir.join "initrd")).expect "an initrd link"
+  dir
+
+@cfg test
+file : &Path -> &str -> std::path::PathBuf
+file root name =
+  p = root.join name
+  (fs::write (&p) name).expect "a file"
+  p
+
+test "the same boot links need no reboot"
+  t       = (tempfile::tempdir ()).expect "a temp dir"
+  k       = file (t.path ()) "linux-6.18.59"
+  i       = file (t.path ()) "initrd-a"
+  booted  = system (t.path ()) "booted" (&k) $ &i
+  current = system (t.path ()) "current" (&k) $ &i
+  assert! \-> (reboot_differences (&booted) $ &current).is_empty ()
+
+test "a kernel move needs a reboot"
+  t       = (tempfile::tempdir ()).expect "a temp dir"
+  old     = file (t.path ()) "linux-6.18.59"
+  new     = file (t.path ()) "linux-6.18.63"
+  i       = file (t.path ()) "initrd-a"
+  booted  = system (t.path ()) "booted" (&old) $ &i
+  current = system (t.path ()) "current" (&new) $ &i
+  assert_eq! \-> reboot_differences (&booted) $ &current \-> ["kernel".to_string ()].to_vec ()
+
+test "a link missing on one side counts"
+  t       = (tempfile::tempdir ()).expect "a temp dir"
+  k       = file (t.path ()) "linux"
+  i       = file (t.path ()) "initrd"
+  booted  = system (t.path ()) "booted" (&k) $ &i
+  current = system (t.path ()) "current" (&k) $ &i
+  m       = file (t.path ()) "modules"
+  (std::os::unix::fs::symlink (&m) (current.join "kernel-modules")).expect "a modules link"
+  assert_eq! \-> reboot_differences (&booted) $ &current \-> ["kernel-modules".to_string ()].to_vec ()
+
+@cfg test
+pub const REPO : &str = "Industrial/nixos-dotfiles"
+
+@cfg test
+pub const BRANCH : &str = "update/flake-lock"
+
+-- One PR as the pulls API lists it, with the nested `html_url`s a regex would trip on.
+@cfg test
+pull : u32 -> &str -> Option (&str) -> String
+pull n head_ref head_repo =
+  repo =
+    | head_repo is Some r = "{{\"full_name\":\"{r}\",\"html_url\":\"https://github.com/{r}\"}}"
+    | head_repo is None   = "null".to_string ()
+  "{{\"url\":\"https://api.github.com/repos/{REPO}/pulls/{n}\", \"html_url\":\"https://github.com/{REPO}/pull/{n}\", \"user\":{{\"login\":\"vbump[bot]\",\"html_url\":\"https://github.com/apps/vbump\"}}, \"head\":{{\"label\":\"x:{head_ref}\",\"ref\":\"{head_ref}\",\"repo\":{repo}}}, \"base\":{{\"ref\":\"main\",\"repo\":{{\"full_name\":\"{REPO}\"}}}}}}"
+
+@cfg test
+page : &[String] -> String
+page pulls =
+  joined = pulls.join ","
+  "[{joined}]"
+
+@cfg test
+url : u32 -> String
+url n = "https://github.com/{REPO}/pull/{n}"
+
+test "the legacy single branch is a lock PR"
+  json = page $ &[pull 7 "update/flake-lock" (Some REPO)]
+  assert_eq! \-> parse_lock_pulls (&json) REPO BRANCH \-> [url 7].to_vec ()
+
+test "a vbump per-input branch is a lock PR"
+  json = page $ &[pull 8 "update/flake-lock-nixpkgs" (Some REPO), pull 9 "update/flake-lock-nix-vscode-extensions" $ Some REPO]
+  assert_eq! \-> parse_lock_pulls (&json) REPO BRANCH \-> [url 8, url 9].to_vec ()
+
+test "an unrelated branch is not"
+  json = page $ &[pull 10 "feat/gh-207-notifier-vdiff" (Some REPO), pull 11 "update/flake-lockfile-docs" $ Some REPO, pull 12 "fix/update/flake-lock" $ Some REPO]
+  assert! \-> (parse_lock_pulls (&json) REPO BRANCH).is_empty ()
+
+test "a fork's branch of the same name is refused"
+  json = page $ &[pull 13 "update/flake-lock" (Some "someone/nixos-dotfiles"), pull 14 "update/flake-lock-nixpkgs" $ Some "someone/nixos-dotfiles", pull 15 "update/flake-lock" None]
+  assert! \-> (parse_lock_pulls (&json) REPO BRANCH).is_empty ()
+
+test "a mixed page keeps only this repo's lock PRs, in order"
+  json = page $ &[pull 20 "update/flake-lock-comin" (Some REPO), pull 21 "feat/x" $ Some REPO, pull 22 "update/flake-lock" $ Some "fork/nixos-dotfiles", pull 23 "update/flake-lock" $ Some REPO]
+  assert_eq! \-> parse_lock_pulls (&json) REPO BRANCH \-> [url 20, url 23].to_vec ()
+
+test "lock branch matching"
+  assert! \-> is_lock_branch "update/flake-lock" BRANCH
+  assert! \-> is_lock_branch "update/flake-lock-nixpkgs" BRANCH
+  assert! \-> !(is_lock_branch "update/flake-locks" BRANCH)
+  assert! \-> !(is_lock_branch "update/flake" BRANCH)
+  assert! \-> !(is_lock_branch "" BRANCH)
+
+test "empty or malformed responses parse to nothing"
+  assert! \-> (parse_lock_pulls "[]" REPO BRANCH).is_empty ()
+  assert! \-> (parse_lock_pulls "{{\"message\":\"API rate limit exceeded\"}}" REPO BRANCH).is_empty ()
+  assert! \-> (parse_lock_pulls "not json" REPO BRANCH).is_empty ()
+
+test "one request lists every open PR, a page of 100"
+  assert_eq! \-> open_pulls_url REPO \-> "https://api.github.com/repos/Industrial/nixos-dotfiles/pulls?state=open&per_page=100"
+
+test "a malformed repo skips the request"
+  assert! \-> (open_lock_prs "not-a-slug" "update/flake-lock").is_empty ()
+
+test "payloads name the PR and the kernel"
+  p = Pending {
+    reboot = ["kernel".to_string ()].to_vec (),
+    lock_prs = ["https://github.com/o/r/pull/7".to_string ()].to_vec (),
+  }
+  out = pending_payloads $ &p
+  assert_eq! \-> out.len () \-> 2
+  assert_eq! \-> out[0].summary \-> "NixOS lock bump awaiting review"
+  assert! \-> out[0].body.contains "https://github.com/o/r/pull/7"
+  assert_eq! \-> out[1].summary \-> "NixOS reboot pending"
+  assert! \-> out[1].body.contains "new kernel"
+
+test "nothing pending sends nothing"
+  assert! \-> (pending_payloads $ &Pending::default ()).is_empty ()
+  assert! \-> (Pending::default ()).is_empty ()

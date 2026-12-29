@@ -1,0 +1,85 @@
+-- Desktop notifications through org.freedesktop.Notifications (the GNOME
+-- banner and tray entry, the channel notify-send uses), and the payloads for
+-- an update set.
+
+import notify_rust::Notification
+
+@derive Debug Clone PartialEq Eq
+pub data NotificationPayload
+  pub summary String
+  pub body    String
+
+-- Why a notice was not shown. NoServer (a headless host) is not a failure of
+-- the run.
+pub errors NotifyError
+  NoServer String  "no notification server reachable: {0}"
+  Send String      "failed to send notification: {0}"
+
+-- What zbus reports when nothing owns org.freedesktop.Notifications, or there
+-- is no session bus to ask (bad or missing address, nothing listening).
+pub const NO_SERVER_MARKERS : [&str; 3] = ["org.freedesktop.DBus.Error.ServiceUnknown", "Failed to connect to address", "address error:"]
+
+-- Sort a send failure: no reachable server, or a real error.
+pub classify_send_error : String -> NotifyError
+classify_send_error message =
+  | NO_SERVER_MARKERS.iter ().any (\m -> message.contains m) = NotifyError::NoServer message
+  | _                                                        = NotifyError::Send message
+
+-- Where notices go.
+pub class Notifier
+  notify : &Self -> &NotificationPayload -> Result () NotifyError
+
+-- The session bus's notification server. A notice stays in the notification
+-- centre until dismissed (timeout 0).
+pub data SystemNotifier = SystemNotifier
+
+notify : &Self -> &NotificationPayload -> Result () NotifyError
+notify (it SystemNotifier) payload =
+  mut n = Notification::new ()
+  n.summary (&payload.summary)
+  n.body (&payload.body)
+  n.appname "nixos-update-notifier"
+  n.timeout 0
+  shown = n.show ()
+  | shown is Ok _  = Ok ()
+  | shown is Err e = Err $ classify_send_error $ e.to_string ()
+
+-- One summary: the count, and the part when there is more than one.
+summary_for : usize -> usize -> usize -> String
+summary_for total parts i =
+  | parts == 1 = "NixOS updates available ({total} packages)"
+  | _          = "NixOS updates available ({total} packages, {i + 1}/{parts})"
+
+-- The payloads for a package update set (one or more notifications).
+pub payloads_for_updates : usize -> &[String] -> Vec NotificationPayload
+payloads_for_updates total bodies =
+  parts = bodies.len ().max 1
+  (bodies.iter ().enumerate ().map (\ib -> NotificationPayload {
+    summary = summary_for total parts ib.0,
+    body = ib.1.clone (),
+  })).collect ()
+
+test "ServiceUnknown means no server (GH-277: mimir's unit failed with it)"
+  e = classify_send_error $ "org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.Notifications was not provided by any .service files".to_string ()
+  assert! \-> matches!(e, NotifyError::NoServer(_))
+
+test "no session bus means no server"
+  e = classify_send_error $ "Failed to connect to address `unix:path=/run/user/1000/bus`: No such file or directory".to_string ()
+  assert! \-> matches!(e, NotifyError::NoServer(_))
+
+test "other send errors stay errors"
+  e = classify_send_error $ "org.freedesktop.DBus.Error.AccessDenied: no".to_string ()
+  assert! \-> matches!(e, NotifyError::Send(_))
+
+test "a single body's summary has the count"
+  payloads = payloads_for_updates 2 $ &["firefox: 1 → 2\nlinux: 6 → 7".to_string ()]
+  assert_eq! \-> payloads.len () \-> 1
+  assert_eq! \-> payloads[0].summary \-> "NixOS updates available (2 packages)"
+  assert! \-> payloads[0].body.contains "firefox: 1 → 2" && payloads[0].body.contains "linux: 6 → 7"
+
+test "several bodies are numbered and list every package"
+  payloads = payloads_for_updates 3 $ &["a".to_string (), "b".to_string (), "c".to_string ()]
+  assert_eq! \-> payloads.len () \-> 3
+  assert_eq! \-> payloads[0].summary \-> "NixOS updates available (3 packages, 1/3)"
+  assert_eq! \-> payloads[2].summary \-> "NixOS updates available (3 packages, 3/3)"
+  assert_eq! \-> (payloads[0].body.clone (), payloads[1].body.clone (), payloads[2].body.clone ()) \-> ("a".to_string (), "b".to_string (), "c".to_string ())

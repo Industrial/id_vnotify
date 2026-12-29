@@ -1,0 +1,51 @@
+-- The upstream lock: `nix flake update` into another file (the flake's own
+-- flake.lock is never touched), and whether it differs.
+
+import std::fs
+import std::path::Path
+import std::process::Command
+
+pub errors LockError
+  MissingFlakeDir String  "flake directory does not exist: {0}"
+  MissingLock String      "flake.lock not found in {0}"
+  Io String               "io error: {0}"
+  UpdateFailed String     "nix flake update failed: {0}"
+
+io : std::io::Error -> LockError
+io e = LockError::Io $ e.to_string ()
+
+-- Write an updated flake.lock to `output` without modifying the flake's lock.
+pub update_lock_to : &Path -> &Path -> Result () LockError
+update_lock_to flake_dir output =
+  | !(flake_dir.is_dir ())                      =
+    return Err $ LockError::MissingFlakeDir $ flake_dir.display ().to_string ()
+  | !((flake_dir.join "flake.lock").is_file ()) =
+    return Err $ LockError::MissingLock $ flake_dir.display ().to_string ()
+  mut command = Command::new "nix"
+  command.args (["--extra-experimental-features", "nix-command flakes", "flake", "update", "--output-lock-file"])
+  command.arg output
+  command.current_dir flake_dir
+  done   = (command.output ().map_err io)?
+  stderr = String::from_utf8_lossy $ &done.stderr
+  | !(done.status.success ()) =
+    return Err $ LockError::UpdateFailed $ stderr.trim ().to_string ()
+  Ok ()
+
+-- True when the candidate lock differs from the flake's current lock.
+pub lock_changed : &Path -> &Path -> Result bool LockError
+lock_changed flake_dir candidate =
+  current = (fs::read $ flake_dir.join "flake.lock").map_err io
+  next    = (fs::read candidate).map_err io
+  Ok $ current? != next?
+
+test "a different lock is a change"
+  dir = (tempfile::tempdir ()).expect "a temp dir"
+  (fs::write (dir.path ().join "flake.lock") "old").expect "written"
+  (fs::write (dir.path ().join "new.lock") "new").expect "written"
+  assert! \-> (lock_changed (dir.path ()) $ &dir.path ().join "new.lock").expect "compared"
+
+test "the same lock is no change"
+  dir = (tempfile::tempdir ()).expect "a temp dir"
+  (fs::write (dir.path ().join "flake.lock") "same").expect "written"
+  (fs::write (dir.path ().join "new.lock") "same").expect "written"
+  assert! \-> !((lock_changed (dir.path ()) $ &dir.path ().join "new.lock").expect "compared")
