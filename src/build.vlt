@@ -1,0 +1,165 @@
+-- The new system: free memory before building it, the build of its toplevel
+-- against the candidate lock, and the closure diff against the running one.
+
+import std::fs
+import std::path::{Path, PathBuf}
+import std::process::Command
+
+import crate::config::Differ
+import crate::diff::{DiffError, PackageChange, parse_diff_closures, parse_vdiff_json}
+
+pub errors BuildError
+  Io String                 "io error: {0}"
+  BuildFailed String        "nix build failed: {0}"
+  DiffFailed String String  "{0} failed: {1}"
+  DiffParse DiffError       "{0}"
+  MemInfo                   "could not read MemAvailable from /proc/meminfo"
+
+io : std::io::Error -> BuildError
+io e = BuildError::Io $ e.to_string ()
+
+-- The KiB on one `MemAvailable:` line, as MiB.
+mib_of : &str -> Result u64 BuildError
+mib_of rest =
+  word = rest.split_whitespace ().next ().ok_or BuildError::MemInfo
+  w    = word?
+  kib  = (w.parse ().map_err (\_ -> BuildError::MemInfo))? : u64
+  Ok $ kib / 1024
+
+-- Available memory in MiB from `/proc/meminfo`.
+pub available_memory_mib : Result u64 BuildError
+available_memory_mib =
+  text = (fs::read_to_string "/proc/meminfo").map_err io
+  text = text?
+  mut it = text.lines ()
+  loop
+    Some line = it.next () else break
+    | line.strip_prefix "MemAvailable:" is Some rest =
+      return mib_of rest
+  Err BuildError::MemInfo
+
+-- Build the NixOS system toplevel using `reference_lock`; its store path.
+pub build_toplevel : &Path -> &str -> &Path -> &Path -> Result PathBuf BuildError
+build_toplevel flake_dir hostname reference_lock out_link =
+  attr        = ".#nixosConfigurations.{hostname}.config.system.build.toplevel"
+  mut command = Command::new "nix"
+  command.args (["--extra-experimental-features", "nix-command flakes", "build", "--print-out-paths", "--reference-lock-file"])
+  command.arg reference_lock
+  command.arg (&attr)
+  command.arg "--out-link"
+  command.arg out_link
+  command.current_dir flake_dir
+  output = (command.output ().map_err io)?
+  stderr = String::from_utf8_lossy $ &output.stderr
+  | !(output.status.success ()) =
+    return Err $ BuildError::BuildFailed $ stderr.trim ().to_string ()
+  -- The out-link when there is one; otherwise the printed path.
+  | out_link.exists ()          =
+    return (fs::canonicalize out_link).map_err io
+  stdout  = String::from_utf8_lossy $ &output.stdout
+  printed = (stdout.lines ().map (\l -> l.trim ())).find (\l -> l.starts_with "/nix/store/")
+  | printed is Some p = Ok $ PathBuf::from p
+  | printed is None   = Err $ BuildError::BuildFailed $ "nix build produced no store path".to_string ()
+
+-- The differ's command line and its name, for an error.
+differ_command : Differ -> &Path -> (&'static str, Command)
+differ_command differ vdiff =
+  | differ is Differ::Vdiff =
+    mut c = Command::new vdiff
+    c.arg "--json"
+    ("vdiff --json", c)
+  | differ is Differ::Nix   =
+    mut c = Command::new "nix"
+    c.args (["--extra-experimental-features", "nix-command flakes", "store", "diff-closures"])
+    ("nix store diff-closures", c)
+
+-- Diff two closures with the configured differ: `vdiff --json` by default,
+-- or `nix store diff-closures` (the rollback, `--differ nix`).
+pub diff_closures : Differ -> &Path -> &Path -> &Path -> Result (Vec PackageChange) BuildError
+diff_closures differ vdiff before after =
+  (name, command) = differ_command differ vdiff
+  mut command     = command
+  command.arg before
+  command.arg after
+  output = (command.output ().map_err io)?
+  stderr = String::from_utf8_lossy $ &output.stderr
+  | !(output.status.success ()) =
+    return Err $ BuildError::DiffFailed (name.to_string ()) (stderr.trim ().to_string ())
+  stdout = String::from_utf8_lossy $ &output.stdout
+  parsed =
+    | differ is Differ::Vdiff = parse_vdiff_json $ &stdout
+    | differ is Differ::Nix   = parse_diff_closures $ &stdout
+  parsed.map_err BuildError::DiffParse
+
+-- An executable stand-in at `bin`, without this process ever holding a
+-- writable fd on it (GH-282). Write-then-exec races under the parallel test
+-- harness: another thread's spawn clones the fd table, its child keeps the
+-- write fd until its own execve, and an exec of the script inside that
+-- window fails with ETXTBSY. So the source goes to a data file that is never
+-- exec'd, and `install`, a separate process whose write fd no sibling can
+-- inherit, creates the executable; `status ()` waits for it to exit.
+@cfg test
+install_stand_in : &Path -> &str -> ()
+install_stand_in bin script =
+  src = bin.with_extension "sh"
+  (fs::write (&src) script).expect "the stand-in's source"
+  mut install = Command::new "install"
+  install.args (["-m", "0755"])
+  install.arg (&src)
+  install.arg bin
+  status = install.status ().expect "install runs"
+  assert! \-> status.success ()
+  ()
+
+-- A stand-in vdiff: refuses anything but `--json <old> <new>`, then prints `json`.
+@cfg test
+fake_vdiff : &Path -> &str -> PathBuf
+fake_vdiff dir json =
+  out = dir.join "out.json"
+  (fs::write (&out) json).expect "the stand-in's output"
+  bin = dir.join "vdiff"
+  install_stand_in (&bin) $ &"#!/bin/sh\n[ \"$1\" = --json ] && [ $# -eq 3 ] || exit 2\nexec cat '{out.display ()}'\n"
+  bin
+
+test "the vdiff differ runs vdiff --json and parses it"
+  t       = (tempfile::tempdir ()).expect "a temp dir"
+  json    = (fs::read_to_string $ (Path::new (env!("CARGO_MANIFEST_DIR"))).join "tests/fixtures/vdiff-drakkar-494-520.json").expect "a fixture"
+  bin     = fake_vdiff (t.path ()) $ &json
+  changes = (diff_closures Differ::Vdiff (&bin) (Path::new "/old") $ Path::new "/new").expect "a diff"
+  assert_eq! \-> changes.len () \-> 9
+  assert_eq! \-> changes[0].to_string () \-> "voltaic: 0.2.1 → 0.3.0"
+
+test "a failing vdiff names the differ"
+  t   = (tempfile::tempdir ()).expect "a temp dir"
+  bin = t.path ().join "vdiff"
+  install_stand_in (&bin) "#!/bin/sh\necho 'no such path' >&2\nexit 1\n"
+  err = (diff_closures Differ::Vdiff (&bin) (Path::new "/old") $ Path::new "/new").expect_err "a failure"
+  assert_eq! \-> err.to_string () \-> "vdiff --json failed: no such path"
+
+test "available memory is read from /proc"
+  assert! \-> (available_memory_mib ()).expect "meminfo" > 0
+
+rust """
+  /// Regression guard for GH-282: threads create and exec stand-ins at once, so
+  /// creations overlap other threads' spawns. With install_stand_in this process
+  /// never holds a writer on a stand-in, so no spawn can inherit one.
+  #[test]
+  fn stand_ins_survive_concurrent_spawns() {{
+      let t = tempfile::tempdir().unwrap();
+      std::thread::scope(|s| {{
+          for thread in 0..8 {{
+              let root = t.path();
+              s.spawn(move || {{
+                  for i in 0..25 {{
+                      let dir = root.join(format!("{{thread}}-{{i}}"));
+                      fs::create_dir(&dir).unwrap();
+                      let bin = dir.join("stand-in");
+                      install_stand_in(&bin, "#!/bin/sh\nexit 0\n");
+                      let status = Command::new(&bin).status().unwrap();
+                      assert!(status.success());
+                  }}
+              }});
+          }}
+      }});
+  }}
+"""

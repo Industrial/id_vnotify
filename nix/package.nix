@@ -26,7 +26,7 @@ in
     src = lib.fileset.toSource {
       root = ../.;
       # The vdiff --json captures the parser tests read.
-      fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../src ../tests/fixtures];
+      fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../build.rs ../src ../tests/fixtures];
     };
     cargoLock.lockFile = ../Cargo.lock;
     doCheck = true;

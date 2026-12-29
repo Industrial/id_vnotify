@@ -10,7 +10,8 @@ nixos-dotfiles `rust/tools/nixos-update-notifier`, which consumes the tagged rel
 
 | Path | What |
 |------|------|
-| `src/lib/*.rs` | The library: config, lock, diff, build, pending, format, notify, run |
+| `src/*.vlt`, `build.rs` | The library in Voltaic, compiled into `OUT_DIR` by `build.rs`: config, lock, diff, build, pending, format, notify, run (an id_effect `Effect`), app |
+| `src/lib.rs` | The `include!`s of the generated modules, nothing else |
 | `src/main.rs`, `tests/fixtures` | The entry point; real `vdiff --json` captures for the parser tests |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |
@@ -29,8 +30,8 @@ devenv test                 # check and check-nix: the CI gate
 ## Rules
 
 - The binary name (`nixos-update-notifier`) never changes: hosts, units and scripts call it.
-- Plain Rust for now; the Voltaic + id_effect port is an open issue.
-- Voltaic and id_effect, once used, are pinned exactly (`=x.y.z`).
+- Source is Voltaic (`.vlt`) on id_effect. No hand-rolled loops, timers or retries around effects. clap's `Config` is a `rust """` block (its attributes and doc comments are the help text).
+- Voltaic and id_effect are pinned exactly (`=x.y.z`).
 - `Cargo.lock` is committed and is what Nix builds from. Never hand-edit it.
 - Commits are conventional (`feat:`, `fix:`, `chore:` …): equilibrium picks the
   next release version from them.

@@ -1,0 +1,65 @@
+-- Package changes as notification bodies: one line per package, split so
+-- each body fits the limit (GNOME truncates large bodies) and none is lost.
+
+import crate::diff::PackageChange
+
+-- One package change as a notification line.
+pub format_package_line : &PackageChange -> String
+format_package_line change = change.to_string ()
+
+-- Split package lines into bodies that each fit within `body_limit`
+-- characters. Never drops packages: a single line over the limit becomes its
+-- own body.
+pub chunk_package_lines : &[String] -> usize -> Vec String
+chunk_package_lines lines body_limit =
+  limit       = body_limit.max 1
+  mut bodies  = Vec::new () : Vec String
+  mut current = String::new ()
+  mut it = lines.iter ()
+  loop
+    Some line = it.next () else break
+    | current.is_empty () && line.len () <= limit =
+      current := line.clone ()
+    | current.is_empty ()                         = bodies.push (line.clone ())
+    | current.len () + 1 + line.len () <= limit   =
+      current.push '\n'
+      current.push_str line
+    | line.len () <= limit                        =
+      bodies.push (current.clone ())
+      current := line.clone ()
+    | _                                           =
+      bodies.push (current.clone ())
+      current := String::new ()
+      bodies.push (line.clone ())
+  | !(current.is_empty ()) = bodies.push current
+  bodies
+
+-- Notification bodies listing every package change.
+pub format_notification_bodies : &[PackageChange] -> usize -> Vec String
+format_notification_bodies changes body_limit =
+  lines = (changes.iter ().map format_package_line).collect () : Vec String
+  chunk_package_lines (&lines) body_limit
+
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+
+test "no lines, no bodies"
+  assert! \-> (chunk_package_lines (&[]) 100).is_empty ()
+
+test "lines under the limit share a body"
+  assert_eq! \-> chunk_package_lines (&strings (&["a: 1 → 2", "b: 3 → 4"])) 100 \-> strings $ &["a: 1 → 2\nb: 3 → 4"]
+
+test "lines split across bodies, none dropped"
+  bodies = chunk_package_lines (&strings (&["firefox: 1 → 2", "linux: 6 → 7", "zsh: 5 → 6"])) 14
+  assert_eq! \-> bodies \-> strings $ &["firefox: 1 → 2", "linux: 6 → 7", "zsh: 5 → 6"]
+
+test "an oversized line is its own body"
+  long = "x".repeat 50
+  assert_eq! \-> chunk_package_lines (std::slice::from_ref $ &long) 10 \-> [long].to_vec ()
+
+test "notification bodies name the exact packages"
+  changes = [crate::diff::change "firefox" "128.0 → 129.0", crate::diff::change "linux" "6.12.1 → 6.12.5"].to_vec ()
+  bodies  = format_notification_bodies (&changes) 900
+  assert_eq! \-> bodies.len () \-> 1
+  assert! \-> bodies[0].contains "firefox: 128.0 → 129.0" && bodies[0].contains "linux: 6.12.1 → 6.12.5"

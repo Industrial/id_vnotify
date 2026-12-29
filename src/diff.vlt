@@ -1,0 +1,166 @@
+-- The package changes between two closures: parsed from `vdiff --json`
+-- (schema 1, the default differ) or from `nix store diff-closures` (the
+-- rollback, `--differ nix`).
+
+import regex::Regex
+
+-- A single package-level change between two store closures.
+@derive Debug Clone PartialEq Eq
+pub data PackageChange
+  pub name   String
+  pub detail String
+
+pub change : &str -> &str -> PackageChange
+change name detail = PackageChange {
+  name = name.to_string (),
+  detail = detail.to_string (),
+}
+
+instance std::fmt::Display PackageChange
+  fmt : &Self -> &mut std::fmt::Formatter '_ -> std::fmt::Result
+  fmt it f =
+    name   = &it.name
+    detail = &it.detail
+    | detail.is_empty () = write!(f, "{}", name)
+    | _                  = write!(f, "{}: {}", name, detail)
+
+-- Why a differ's output could not be read.
+pub errors DiffError
+  Regex String  "failed to compile diff-closures parser: {0}"
+  Json String   "vdiff --json output is not valid: {0}"
+  Schema u64    "vdiff --json schema {0} is not supported (expected 1)"
+
+-- The `vdiff --json` schema this parser reads.
+pub const VDIFF_SCHEMA : u64 = 1
+
+-- One package entry of `vdiff --json`. Unknown fields are ignored.
+@derive Debug serde::Deserialize
+data VdiffPackage
+  name String
+  kind String
+  old  (Vec String)
+  new  (Vec String)
+
+-- The parts of a `vdiff --json` report the notifier uses. `selectionChanged`
+-- is left out on purpose: same versions on both sides is not an update.
+@derive Debug serde::Deserialize
+data VdiffReport
+  schema  u64
+  changed (Vec VdiffPackage)
+  added   (Vec VdiffPackage)
+  removed (Vec VdiffPackage)
+
+-- One version as diff-closures writes it: `ε` for a path with no version.
+version_text : &str -> &str
+version_text v =
+  | v.is_empty () = "ε"
+  | _             = v
+
+-- One side's versions as `nix store diff-closures` writes them: comma
+-- separated, `ε` for a path with no version, `∅` when the package is not on
+-- that side.
+versions_text : &[String] -> String
+versions_text versions =
+  | versions.is_empty () = "∅".to_string ()
+  | _                    = ((versions.iter ().map (\v -> version_text v)).collect () : Vec (&str)).join ", "
+
+-- One entry in the notifier's `name: old → new` form; a downgrade says so.
+change_of : &VdiffPackage -> PackageChange
+change_of p =
+  arrow = "{versions_text (&p.old)} → {versions_text (&p.new)}"
+  detail =
+    | p.kind == "downgraded" = "{arrow} (downgrade)"
+    | _                      = arrow
+  PackageChange {
+    name = p.name.clone (),
+    detail,
+  }
+
+-- Parse `vdiff --json` (schema 1) into package changes. Version changes come
+-- first, then added, then removed packages, each sorted by name as vdiff
+-- sorts them.
+pub parse_vdiff_json : &str -> Result (Vec PackageChange) DiffError
+parse_vdiff_json json =
+  report = ((serde_json::from_str json : Result VdiffReport serde_json::Error).map_err (\e -> DiffError::Json $ e.to_string ()))?
+  | report.schema != VDIFF_SCHEMA =
+    return Err $ DiffError::Schema report.schema
+  Ok $ (((report.changed.iter ().chain (&report.added)).chain (&report.removed)).map change_of).collect ()
+
+-- Progress and warning noise from the experimental nix CLI.
+noise : &str -> bool
+noise line = line.is_empty () || line.starts_with "warning:" || line.starts_with "evaluating"
+
+-- Parse `nix store diff-closures` stdout into package changes. Only the
+-- rollback differ (`--differ nix`) uses this. Lines look like
+-- `firefox: 128.0 → 129.0`, `firefox: 128.0 → 129.0, +12.3 MiB`,
+-- `bluez-qt: +12.6 KiB` or `kdeconnect: 20.08.2 → ∅, -6597.8 KiB`.
+pub parse_diff_closures : &str -> Result (Vec PackageChange) DiffError
+parse_diff_closures output =
+  line_re     = ((Regex::new "^(?P<name>[A-Za-z0-9._+-]+):\\s*(?P<detail>.*)$").map_err (\e -> DiffError::Regex $ e.to_string ()))?
+  mut changes = Vec::new () : Vec PackageChange
+  mut it = output.lines ()
+  loop
+    Some raw = it.next () else break
+    line = raw.trim ()
+    caps = line_re.captures line
+    | noise line     = ()
+    | caps is Some c = changes.push (change ((c.name "name").unwrap ().as_str ()) $ (c.name "detail").unwrap ().as_str ().trim ())
+    | _              = ()
+  Ok changes
+
+@cfg test
+fixture : &str -> String
+fixture name = (std::fs::read_to_string $ ((std::path::Path::new (env!("CARGO_MANIFEST_DIR"))).join "tests/fixtures").join name).expect "a fixture"
+
+@cfg test
+lines : &[PackageChange] -> Vec String
+lines changes = (changes.iter ().map (\c -> c.to_string ())).collect ()
+
+test "a real pair lists changed, then added, then removed"
+  changes = (parse_vdiff_json $ &fixture "vdiff-drakkar-494-520.json").expect "parsed"
+  assert_eq! \-> lines $ &changes \-> ["voltaic: 0.2.1 → 0.3.0", "etc-overlay-carry-out: ∅ → ε", "unit-vci.service: ∅ → ε", "unit-vexporter.service: ∅ → ε", "vci: ∅ → 0.1.0", "vexporter: ∅ → 0.1.0", "vlocate: ∅ → 0.1.0", "vswitch: ∅ → ε, 0.1.0", "command-not-found: ε → ∅"].to_vec ()
+
+test "identical closures have no changes"
+  assert! \-> ((parse_vdiff_json $ &fixture "vdiff-drakkar-519-520.json").expect "parsed").is_empty ()
+
+test "a large real pair counts every entry but selection changes"
+  changes = (parse_vdiff_json $ &fixture "vdiff-drakkar-493-494.json").expect "parsed"
+  assert_eq! \-> changes.len () \-> 70 + 84 + 29
+  assert! \-> !(changes.iter ().any (\c -> c.name == "keyutils"))
+  chromium = (changes.iter ().find (\c -> c.name == "chromium")).expect "chromium"
+  assert_eq! \-> chromium.detail \-> "157.0.8103.78, 157.0.8103.78_fish-completions, 157.0.8103.78-sandbox → 158.0.8127.36, 158.0.8127.36_fish-completions, 158.0.8127.36-sandbox"
+
+test "downgrades are marked"
+  changes = (parse_vdiff_json $ &fixture "vdiff-drakkar-493-494.json").expect "parsed"
+  assert_eq! \-> (changes.iter ().filter (\c -> c.detail.ends_with " (downgrade)")).count () \-> 13
+
+test "another schema is refused"
+  json = (fixture "vdiff-drakkar-494-520.json").replace "\"schema\": 1" "\"schema\": 2"
+  assert! \-> matches!(parse_vdiff_json(&json), Err(DiffError::Schema(2)))
+
+test "text output is refused"
+  assert! \-> matches!(parse_vdiff_json("<<< /run/current-system\n>>> result\n"), Err(DiffError::Json(_)))
+
+test "typical nixos output gives named packages"
+  out     = "acpi-call: 2020-04-07-5.8.16 → 2020-04-07-5.8.18\nbaloo-widgets: 20.08.1 → 20.08.2\nbluez-qt: +12.6 KiB\ndolphin: 20.08.1 → 20.08.2, +13.9 KiB\nkdeconnect: 20.08.2 → ∅, -6597.8 KiB\nkdeconnect-kde: ∅ → 20.08.2, +6599.7 KiB\n"
+  changes = (parse_diff_closures out).expect "parsed"
+  assert_eq! \-> changes.len () \-> 6
+  assert_eq! \-> changes[0].name \-> "acpi-call"
+  assert_eq! \-> changes[0].detail \-> "2020-04-07-5.8.16 → 2020-04-07-5.8.18"
+  assert_eq! \-> changes[2].name \-> "bluez-qt"
+  assert_eq! \-> changes[2].detail \-> "+12.6 KiB"
+  assert_eq! \-> changes[4].name \-> "kdeconnect"
+  assert_eq! \-> changes[5].name \-> "kdeconnect-kde"
+
+test "empty output gives nothing"
+  assert! \-> ((parse_diff_closures "").expect "parsed").is_empty ()
+  assert! \-> ((parse_diff_closures "\n\n  \n").expect "parsed").is_empty ()
+
+test "warning lines are skipped"
+  changes = (parse_diff_closures "warning: experimental feature\nfirefox: 1 → 2\n").expect "parsed"
+  assert_eq! \-> changes.len () \-> 1
+  assert_eq! \-> changes[0].name \-> "firefox"
+
+test "display is name and detail, or the name alone"
+  assert_eq! \-> (change "firefox" "128 → 129").to_string () \-> "firefox: 128 → 129"
+  assert_eq! \-> (change "firefox" "").to_string () \-> "firefox"

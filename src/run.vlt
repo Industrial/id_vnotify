@@ -1,0 +1,284 @@
+-- One run: what is pending on the operator (notified first, so it reaches
+-- them even when the upstream check then fails), then, unless a lock-bump PR
+-- is already open, whether upstream moved and what it would change.
+--
+-- The run is an id_effect `Effect`: the pending lookup, its notices and the
+-- upstream check are its steps, each deferred until the effect runs, with
+-- one typed error.
+
+import std::path::PathBuf
+import std::sync::Arc
+
+import id_effect::{Effect, HNil, fail, succeed, suspend, sync}
+
+import crate::build::{BuildError, available_memory_mib, build_toplevel, diff_closures}
+import crate::config::{Config, flake_dir}
+import crate::diff::PackageChange
+import crate::format::format_notification_bodies
+import crate::lock::{LockError, lock_changed, update_lock_to}
+import crate::notify::{NotificationPayload, Notifier, NotifyError, payloads_for_updates}
+import crate::pending::{Pending, open_lock_prs, pending_payloads, reboot_differences}
+
+pub errors RunError
+  Lock LockError      "{0}"
+  Build BuildError    "{0}"
+  Notify NotifyError  "{0}"
+  Io String           "io error: {0}"
+
+@derive Debug Clone PartialEq Eq
+pub data CheckOutcome
+  -- The flake lock is already current: nothing to report.
+  = UpToDate
+  -- A lock-bump PR is already open, so the local upstream check (and its
+  -- build) is skipped: the PR body carries the per-host diff.
+  | ReviewPending
+  -- The lock would change but the package diff was skipped (`lock_only` or
+  -- low memory): the reason, and the notices.
+  | LockUpdatesPending String (Vec NotificationPayload)
+  -- The new closure was built: the exact package changes, and the notices.
+  | PackageUpdates (Vec PackageChange) (Vec NotificationPayload)
+  -- The lock changed but the closures are identical at package level.
+  | LockChangedNoPackageDiff
+
+-- Everything one run found: operator actions pending, and what upstream
+-- would change.
+@derive Debug Clone PartialEq Eq
+pub data CheckReport
+  pub pending Pending
+  pub outcome CheckOutcome
+
+-- Where notices go, shared by the run's steps.
+pub type SharedNotifier = Arc (dyn Notifier + Send + Sync)
+
+-- Where a lock bump should come from, appended to every "upstream moved" notice.
+pub const BUMP_HINT : &str = "Lock bumps land as a reviewed PR: run the \"Update flake.lock\" workflow, or bump on a branch with bin/update/flake. Hosts converge from merged main."
+
+lifted : given <A: Send + 'static> Result A RunError -> Effect A RunError HNil
+lifted r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e
+
+collect_pending : &Config -> Pending
+collect_pending config =
+  lock_prs =
+    | config.github_repo.is_empty () = Vec::new ()
+    | _                              = open_lock_prs (&config.github_repo) (&config.lock_branch)
+  Pending {
+    reboot = reboot_differences (&config.booted_system) (&config.current_system),
+    lock_prs,
+  }
+
+-- Log a notice no server could show.
+logged : &mut dyn std::io::Write -> &NotificationPayload -> &str -> ()
+logged log p detail =
+  -- A notice that cannot reach stderr either has nowhere left to go.
+  (writeln!(log, "nixos-update-notifier: no notification server reachable ({}); logging the notice instead\n--- {} ---\n{}", detail, p.summary, p.body)).ok ()
+  ()
+
+-- Send each notice. A host with no notification server (GH-277: mimir,
+-- headless) gets the notice in the journal instead, and the run goes on; any
+-- other send error stops it.
+pub deliver : &dyn Notifier -> &[NotificationPayload] -> &mut dyn std::io::Write -> Result () NotifyError
+deliver notifier payloads log =
+  mut it = payloads.iter ()
+  loop
+    Some p = it.next () else break
+    sent = notifier.notify p
+    | sent is Err (NotifyError::NoServer detail) = logged log p $ &detail
+    | sent is Err e                              =
+      return Err e
+    | sent is Ok _                               = ()
+  Ok ()
+
+maybe_notify : &Config -> &dyn Notifier -> &[NotificationPayload] -> Result () RunError
+maybe_notify config notifier payloads =
+  | config.no_notify = Ok ()
+  | _                = (deliver notifier payloads $ &mut std::io::stderr ()).map_err RunError::Notify
+
+-- `(reason, notification text)` when the closure build must be skipped.
+pub skip_build_reason : &Config -> Result (Option (String, String)) RunError
+skip_build_reason config =
+  | config.lock_only =
+    return Ok $ Some ("lock_only".to_string (), "flake.lock would change. Re-run without --lock-only to list packages.".to_string ())
+  avail = (available_memory_mib ()).map_err RunError::Build
+  avail = avail?
+  need  = config.min_mem_mib
+  | avail < need =
+    return Ok $ Some ("low_memory:{avail}", "flake.lock would change, but only {avail} MiB RAM is free (need ≥ {need} MiB to build and list packages). Free memory, then run:\n  nixos-update-notifier")
+  Ok None
+
+-- Would `nix flake update` move the lock, and if so, what would change for
+-- this host.
+check_upstream : &Config -> &dyn Notifier -> Result CheckOutcome RunError
+check_upstream config notifier =
+  work     = (tempfile::TempDir::new ()).map_err (\e -> RunError::Io $ e.to_string ())
+  work     = work?
+  new_lock = work.path ().join "flake.lock"
+  ((update_lock_to (flake_dir config) (&new_lock)).map_err RunError::Lock)?
+  changed = ((lock_changed (flake_dir config) (&new_lock)).map_err RunError::Lock)?
+  | !changed =
+    return Ok CheckOutcome::UpToDate
+  skip = (skip_build_reason config)?
+  | skip is Some (reason, text) =
+    payloads = [NotificationPayload {
+      summary = "NixOS flake updates available".to_string (),
+      body = "{text}\n{BUMP_HINT}",
+    }].to_vec ()
+    (maybe_notify config notifier $ &payloads)?
+    return Ok $ CheckOutcome::LockUpdatesPending reason payloads
+  out_link   = work.path ().join "result"
+  new_system = ((build_toplevel (flake_dir config) (&config.hostname) (&new_lock) (&out_link)).map_err RunError::Build)?
+  changes    = ((diff_closures config.differ (&config.vdiff) (&config.current_system) (&new_system)).map_err RunError::Build)?
+  | changes.is_empty () =
+    return Ok CheckOutcome::LockChangedNoPackageDiff
+  bodies   = format_notification_bodies (&changes) config.body_limit
+  payloads = payloads_for_updates (changes.len ()) (&bodies)
+  (maybe_notify config notifier $ &payloads)?
+  Ok $ CheckOutcome::PackageUpdates changes payloads
+
+-- The pending actions, looked up when the effect runs.
+pending_of : Config -> Effect Pending RunError HNil
+pending_of config = sync $ move \-> collect_pending $ &config
+
+-- The notices, unless --no-notify, sent when the effect runs.
+notified : Config -> SharedNotifier -> Vec NotificationPayload -> Effect () RunError HNil
+notified config notifier payloads = suspend $ move \-> lifted $ maybe_notify (&config) (notifier.as_ref ()) $ &payloads
+
+-- The upstream check, or the open PR that makes it moot.
+outcome_of : bool -> Config -> SharedNotifier -> Effect CheckOutcome RunError HNil
+outcome_of review config notifier =
+  | review = succeed CheckOutcome::ReviewPending
+  | _      = suspend $ move \-> lifted $ check_upstream (&config) $ notifier.as_ref ()
+
+after_pending : Config -> SharedNotifier -> Pending -> Effect CheckReport RunError HNil
+after_pending config notifier pending =
+  payloads = pending_payloads $ &pending
+  review   = !(pending.lock_prs.is_empty ())
+  later    = config.clone ()
+  shared   = notifier.clone ()
+  (notified config notifier payloads).flat_map (move \_ -> (outcome_of review later shared).map (move \outcome -> CheckReport {
+    pending,
+    outcome,
+  }))
+
+-- One run, as an effect.
+pub run_check : Config -> SharedNotifier -> Effect CheckReport RunError HNil
+run_check config notifier = (pending_of $ config.clone ()).flat_map (move \pending -> after_pending config notifier pending)
+
+-- The unified root flake (ADR-0001): every host is
+-- `nixosConfigurations.<host>` of `$HOME/.dotfiles`.
+pub default_flake_dir : &str -> PathBuf
+default_flake_dir home = (PathBuf::from home).join ".dotfiles"
+
+-- Test notifiers: one that records, one with no server, one that refuses.
+@cfg test
+data Recorder
+  sent (std::sync::Mutex (Vec NotificationPayload))
+
+@cfg test
+instance Notifier Recorder
+  notify : &Self -> &NotificationPayload -> Result () NotifyError
+  notify it payload =
+    (it.sent.lock ().expect "the record").push (payload.clone ())
+    Ok ()
+
+@cfg test
+data Headless
+  tries std::sync::atomic::AtomicUsize
+
+@cfg test
+instance Notifier Headless
+  notify : &Self -> &NotificationPayload -> Result () NotifyError
+  notify it _payload =
+    it.tries.fetch_add 1 std::sync::atomic::Ordering::SeqCst
+    Err $ NotifyError::NoServer $ "org.freedesktop.DBus.Error.ServiceUnknown: no Notifications owner".to_string ()
+
+@cfg test
+data Broken = Broken
+
+@cfg test
+instance Notifier Broken
+  notify : &Self -> &NotificationPayload -> Result () NotifyError
+  notify it _payload = Err $ NotifyError::Send $ "org.freedesktop.DBus.Error.AccessDenied".to_string ()
+
+@cfg test
+path_arg : &std::path::Path -> String
+path_arg p = p.to_string_lossy ().into_owned ()
+
+-- A config whose reboot check finds a pending kernel and whose upstream
+-- check then fails on the missing flake directory.
+@cfg test
+reboot_pending_config : &std::path::Path -> Config
+reboot_pending_config t =
+  old = t.join "linux-old"
+  new = t.join "linux-new"
+  (std::fs::write (&old) "o").expect "a kernel"
+  (std::fs::write (&new) "n").expect "a kernel"
+  (std::fs::create_dir $ t.join "booted").expect "a system"
+  (std::os::unix::fs::symlink (&old) ((t.join "booted").join "kernel")).expect "a link"
+  (std::fs::create_dir $ t.join "current").expect "a system"
+  (std::os::unix::fs::symlink (&new) ((t.join "current").join "kernel")).expect "a link"
+  crate::config::parse_from $ ["nixos-update-notifier".to_string (), "--flake".to_string (), path_arg $ &t.join "no-flake", "--booted-system".to_string (), path_arg $ &t.join "booted", "--current-system".to_string (), path_arg $ &t.join "current"]
+
+@cfg test
+failure : Effect CheckReport RunError HNil -> Option RunError
+failure eff = eff.block_on ().into_result ().err ().and_then (\c -> c.fail_option ())
+
+test "no server logs every notice and succeeds (GH-277)"
+  payloads = payloads_for_updates 3 (&["a: 1 → 2".to_string (), "b: 3 → 4".to_string ()])
+  headless = Headless {
+    tries = std::sync::atomic::AtomicUsize::new 0,
+  }
+  mut log = Vec::new () : Vec u8
+  (deliver (&headless) (&payloads) $ &mut log).expect "delivered"
+  assert_eq! \-> headless.tries.load std::sync::atomic::Ordering::SeqCst \-> 2
+  text = (String::from_utf8 log).expect "utf-8"
+  assert_eq! \-> (text.matches "no notification server reachable").count () \-> 2
+  assert! \-> text.contains "NixOS updates available (3 packages, 1/2)" && text.contains "b: 3 → 4"
+
+test "no server does not stop the run: the real error after it does"
+  t = (tempfile::tempdir ()).expect "a temp dir"
+  headless = Arc::new $ Headless {
+    tries = std::sync::atomic::AtomicUsize::new 0,
+  }
+  err = failure $ run_check (reboot_pending_config $ t.path ()) $ headless.clone ()
+  assert! \-> matches!(err, Some(RunError::Lock(LockError::MissingFlakeDir(_))))
+  assert_eq! \-> headless.tries.load std::sync::atomic::Ordering::SeqCst \-> 1
+
+test "other send errors still fail the run"
+  t   = (tempfile::tempdir ()).expect "a temp dir"
+  err = failure $ run_check (reboot_pending_config $ t.path ()) $ Arc::new Broken
+  assert! \-> matches!(err, Some(RunError::Notify(NotifyError::Send(_))))
+
+test "the default flake is the root flake"
+  assert_eq! \-> default_flake_dir "/home/tom" \-> PathBuf::from "/home/tom/.dotfiles"
+
+test "lock-only skips the build and points at the PR flow"
+  config = crate::config::parse_from $ ["nixos-update-notifier", "--lock-only"]
+  reason = ((skip_build_reason $ &config).expect "a reason").expect "skipped"
+  assert_eq! \-> reason.0 \-> "lock_only"
+  assert! \-> BUMP_HINT.contains "Update flake.lock"
+
+test "a pending reboot is notified before the upstream check"
+  t = (tempfile::tempdir ()).expect "a temp dir"
+  rec = Arc::new $ Recorder {
+    sent = std::sync::Mutex::new $ Vec::new (),
+  }
+  err = failure $ run_check (reboot_pending_config $ t.path ()) $ rec.clone ()
+  assert! \-> matches!(err, Some(RunError::Lock(LockError::MissingFlakeDir(_))))
+  sent = rec.sent.lock ().expect "the record"
+  assert_eq! \-> sent.len () \-> 1
+  assert_eq! \-> sent[0].summary \-> "NixOS reboot pending"
+
+test "--no-notify suppresses pending notices"
+  t = (tempfile::tempdir ()).expect "a temp dir"
+  k = t.path ().join "k"
+  (std::fs::write (&k) "k").expect "a kernel"
+  (std::fs::create_dir $ t.path ().join "current").expect "a system"
+  (std::os::unix::fs::symlink (&k) ((t.path ().join "current").join "kernel")).expect "a link"
+  config = crate::config::parse_from $ ["nixos-update-notifier".to_string (), "--no-notify".to_string (), "--flake".to_string (), path_arg $ &t.path ().join "no-flake", "--booted-system".to_string (), path_arg $ &t.path ().join "absent", "--current-system".to_string (), path_arg $ &t.path ().join "current"]
+  rec = Arc::new $ Recorder {
+    sent = std::sync::Mutex::new $ Vec::new (),
+  }
+  assert! \-> (failure $ run_check config $ rec.clone ()).is_some ()
+  assert! \-> (rec.sent.lock ().expect "the record").is_empty ()

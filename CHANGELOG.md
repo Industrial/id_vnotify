@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 - 2026-12-29
+
+Ported to Voltaic 3.1.0 (`src/*.vlt`, compiled by `build.rs`) on id_effect 0.13.0: the
+run is an id_effect `Effect` (the pending lookup, its notices and the upstream check are
+its steps). Behaviour, the binary name, flags, environment variables, output and exit codes
+are unchanged. Library API: `Notifier::notify` takes `&self`, `run_check` takes the
+config and an `Arc<dyn Notifier>` by value and returns the effect, and the
+`CheckOutcome` variants with data are positional.
+
 ## 0.1.0 - 2026-12-28
 
 First version in its own repository: extracted from
