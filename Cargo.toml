@@ -18,7 +18,7 @@ build = "build.rs"
 
 [dependencies]
 # One id_effect version per build (types do not unify): pinned exactly.
-id_effect = "=0.13.0"
+id_effect = "=0.14.0"
 # The command line (flags, env fallbacks, --help, --version) stays clap's.
 clap = { version = "4.5", features = ["derive", "env"] }
 notify-rust = "4.11"
