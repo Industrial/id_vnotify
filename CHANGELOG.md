@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-12-30
+
+### Fixes and other changes
+
+- chore(deps): bump id_effect to v0.14.0 (#3) (431bafa)
+
 ## 0.2.0 - 2026-12-29
 
 Ported to Voltaic 3.1.0 (`src/*.vlt`, compiled by `build.rs`) on id_effect 0.13.0: the
