@@ -1,6 +1,6 @@
 [package]
 name = "id_vnotify"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 authors = ["Industrial <tom.wieland@gmail.com>"]
 description = "Notify when NixOS flake updates are available, listing exact package changes"
