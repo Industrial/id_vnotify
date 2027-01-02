@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "id_vnotify"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "clap",
  "id_effect",
