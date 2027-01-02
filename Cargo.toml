@@ -29,8 +29,8 @@ tempfile = "3.20"
 
 # Voltaic as a library: build.rs compiles src/*.vlt into OUT_DIR. Pinned exactly.
 [build-dependencies]
-voltaic-driver = "=3.2.0"
-voltaic-diag = "=3.2.0"
+voltaic-driver = "=3.3.0"
+voltaic-diag = "=3.3.0"
 
 [lib]
 name = "nixos_update_notifier"
